@@ -47,6 +47,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 
 	"github.com/openshift/cluster-monitoring-operator/pkg/alert"
 	"github.com/openshift/cluster-monitoring-operator/pkg/client"
@@ -996,6 +997,12 @@ func (o *Operator) mergeClusterMonitoringCRD(ctx context.Context, c *manifests.C
 		}
 	}
 
+	if crd.Spec.UserDefined.Mode != "" {
+		if err := o.mergeUserDefinedMonitoring(c, &crd.Spec.UserDefined); err != nil {
+			return fmt.Errorf("failed to merge UserDefined: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -1067,6 +1074,21 @@ func (o *Operator) mergeAlertmanagerConfig(c *manifests.Config, amConfig *config
 				Spec: cfg.VolumeClaimTemplate.Spec,
 			}
 		}
+	}
+
+	return nil
+}
+
+func (o *Operator) mergeUserDefinedMonitoring(c *manifests.Config, udm *configv1alpha1.UserDefinedMonitoring) error {
+	if c.ClusterMonitoringConfiguration == nil {
+		c.ClusterMonitoringConfiguration = &manifests.ClusterMonitoringConfiguration{}
+	}
+
+	switch udm.Mode {
+	case configv1alpha1.UserDefinedDisabled:
+		c.ClusterMonitoringConfiguration.UserWorkloadEnabled = ptr.To(false)
+	case configv1alpha1.UserDefinedNamespaceIsolated:
+		c.ClusterMonitoringConfiguration.UserWorkloadEnabled = ptr.To(true)
 	}
 
 	return nil
