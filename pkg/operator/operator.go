@@ -40,6 +40,7 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	apiutilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	auditv1 "k8s.io/apiserver/pkg/apis/audit/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -1003,6 +1004,15 @@ func (o *Operator) mergeClusterMonitoringCRD(ctx context.Context, c *manifests.C
 		}
 	}
 
+	// Check if any MetricsServerConfig field is set
+	msc := &crd.Spec.MetricsServerConfig
+	if msc.Audit.Profile != "" || len(msc.NodeSelector) > 0 || len(msc.Tolerations) > 0 ||
+		msc.Verbosity != "" || len(msc.Resources) > 0 || len(msc.TopologySpreadConstraints) > 0 {
+		if err := o.mergeMetricsServerConfig(c, msc); err != nil {
+			return fmt.Errorf("failed to merge MetricsServerConfig: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -1089,6 +1099,86 @@ func (o *Operator) mergeUserDefinedMonitoring(c *manifests.Config, udm *configv1
 		c.ClusterMonitoringConfiguration.UserWorkloadEnabled = ptr.To(false)
 	case configv1alpha1.UserDefinedNamespaceIsolated:
 		c.ClusterMonitoringConfiguration.UserWorkloadEnabled = ptr.To(true)
+	}
+
+	return nil
+}
+
+func (o *Operator) mergeMetricsServerConfig(c *manifests.Config, msc *configv1alpha1.MetricsServerConfig) error {
+	if c.ClusterMonitoringConfiguration == nil {
+		c.ClusterMonitoringConfiguration = &manifests.ClusterMonitoringConfiguration{}
+	}
+
+	if c.ClusterMonitoringConfiguration.MetricsServerConfig == nil {
+		c.ClusterMonitoringConfiguration.MetricsServerConfig = &manifests.MetricsServerConfig{}
+	}
+
+	cfg := c.ClusterMonitoringConfiguration.MetricsServerConfig
+
+	if msc.Audit.Profile != "" {
+		if cfg.Audit == nil {
+			cfg.Audit = &manifests.Audit{}
+		}
+		// Map AuditProfile to audit.Level
+		switch msc.Audit.Profile {
+		case configv1alpha1.AuditProfileNone:
+			cfg.Audit.Profile = auditv1.LevelNone
+		case configv1alpha1.AuditProfileMetadata:
+			cfg.Audit.Profile = auditv1.LevelMetadata
+		case configv1alpha1.AuditProfileRequest:
+			cfg.Audit.Profile = auditv1.LevelRequest
+		case configv1alpha1.AuditProfileRequestResponse:
+			cfg.Audit.Profile = auditv1.LevelRequestResponse
+		}
+	}
+
+	if len(msc.NodeSelector) > 0 {
+		cfg.NodeSelector = msc.NodeSelector
+	}
+
+	if len(msc.Tolerations) > 0 {
+		cfg.Tolerations = msc.Tolerations
+	}
+
+	// Verbosity level
+	if msc.Verbosity != "" {
+		switch msc.Verbosity {
+		case configv1alpha1.VerbosityLevelErrors:
+			cfg.Verbosity = 0 // Errors only
+		case configv1alpha1.VerbosityLevelInfo:
+			cfg.Verbosity = 2 // Info only
+		case configv1alpha1.VerbosityLevelTrace:
+			cfg.Verbosity = 4 // Trace only
+		case configv1alpha1.VerbosityLevelTraceAll:
+			cfg.Verbosity = 10 // TraceAll only
+		}
+	}
+
+	// Map Resources
+	if len(msc.Resources) > 0 {
+		if cfg.Resources == nil {
+			cfg.Resources = &v1.ResourceRequirements{}
+		}
+		// Convert from ContainerResource list to ResourceRequirements
+		for _, res := range msc.Resources {
+			if !res.Request.IsZero() {
+				if cfg.Resources.Requests == nil {
+					cfg.Resources.Requests = v1.ResourceList{}
+				}
+				cfg.Resources.Requests[v1.ResourceName(res.Name)] = res.Request
+			}
+			if !res.Limit.IsZero() {
+				if cfg.Resources.Limits == nil {
+					cfg.Resources.Limits = v1.ResourceList{}
+				}
+				cfg.Resources.Limits[v1.ResourceName(res.Name)] = res.Limit
+			}
+		}
+	}
+
+	// Map TopologySpreadConstraints
+	if len(msc.TopologySpreadConstraints) > 0 {
+		cfg.TopologySpreadConstraints = msc.TopologySpreadConstraints
 	}
 
 	return nil

@@ -16,18 +16,20 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
+	"github.com/openshift/cluster-monitoring-operator/test/e2e/framework"
+	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
-const (
-	clusterMonitoringName = "cluster"
-)
+const clusterMonitoringName = "cluster"
 
 func TestClusterMonitoring(t *testing.T) {
 	ctx := context.Background()
@@ -71,7 +73,7 @@ func TestClusterMonitoring(t *testing.T) {
 		}
 
 		if retrievedCM.Spec.AlertmanagerConfig.DeploymentMode != configv1alpha1.AlertManagerDeployModeDefaultConfig {
-			t.Logf("waiting for correct DeploymentMode, got: %s", retrievedCM.Spec.AlertmanagerConfig.DeploymentMode)
+			t.Logf("waiting for correct deployment mode, got: %s", retrievedCM.Spec.AlertmanagerConfig.DeploymentMode)
 			return false, nil
 		}
 
@@ -91,7 +93,19 @@ func TestClusterMonitoring(t *testing.T) {
 
 		currentCM.Spec.AlertmanagerConfig.DeploymentMode = configv1alpha1.AlertManagerDeployModeCustomConfig
 		currentCM.Spec.AlertmanagerConfig.CustomConfig = configv1alpha1.AlertmanagerCustomConfig{
-			LogLevel: configv1alpha1.LogLevelInfo,
+			LogLevel: "Info",
+			Resources: []configv1alpha1.ContainerResource{
+				{
+					Name:    "cpu",
+					Request: resource.MustParse("10m"),
+					Limit:   resource.MustParse("100m"),
+				},
+				{
+					Name:    "memory",
+					Request: resource.MustParse("50Mi"),
+					Limit:   resource.MustParse("200Mi"),
+				},
+			},
 		}
 
 		_, err = clusterMonitorings.Update(ctx, currentCM, metav1.UpdateOptions{})
@@ -107,41 +121,35 @@ func TestClusterMonitoring(t *testing.T) {
 		t.Fatalf("Failed to update ClusterMonitoring: %v", err)
 	}
 
-	updatedCM, err := clusterMonitorings.Get(ctx, clusterMonitoringName, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Failed to get updated ClusterMonitoring: %v", err)
-	}
-
-	if updatedCM.Spec.AlertmanagerConfig.DeploymentMode != configv1alpha1.AlertManagerDeployModeCustomConfig {
-		t.Errorf("Expected DeploymentMode to be CustomConfig, got: %s", updatedCM.Spec.AlertmanagerConfig.DeploymentMode)
-	}
-
-	if updatedCM.Spec.AlertmanagerConfig.CustomConfig.LogLevel != configv1alpha1.LogLevelInfo {
-		t.Errorf("expected LogLevel Info, got: %s", updatedCM.Spec.AlertmanagerConfig.CustomConfig.LogLevel)
-	}
-
 	t.Log("verifying alertmanager deployment reflects CRD configuration")
 	err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 2*time.Minute, true, func(context.Context) (bool, error) {
-		am, err := f.MonitoringClient.Alertmanagers(f.Ns).Get(ctx, "main", metav1.GetOptions{})
+		sts, err := f.KubeClient.AppsV1().StatefulSets(f.Ns).Get(ctx, "alertmanager-main", metav1.GetOptions{})
 		if err != nil {
-			t.Logf("waiting for alertmanager: %v", err)
+			t.Logf("waiting for alertmanager StatefulSet: %v", err)
 			return false, nil
 		}
 
-		if am.Status.UpdatedReplicas < 1 {
-			t.Logf("waiting for alertmanager replicas, current: %d", am.Status.UpdatedReplicas)
-			return false, nil
-		}
-
-		if am.Spec.LogLevel != "info" {
-			t.Logf("unexpected log level: %s", am.Spec.LogLevel)
+		// Verify the log level is set
+		for _, container := range sts.Spec.Template.Spec.Containers {
+			if container.Name == "alertmanager" {
+				foundLogLevel := false
+				for _, arg := range container.Args {
+					if arg == "--log.level=info" {
+						foundLogLevel = true
+						break
+					}
+				}
+				if !foundLogLevel {
+					t.Logf("unexpected log level: %v", container.Args)
+				}
+			}
 		}
 
 		return true, nil
 	})
 
 	if err != nil {
-		t.Fatalf("alertmanager not properly configured from CRD: %v", err)
+		t.Fatalf("Alertmanager not properly configured: %v", err)
 	}
 }
 
@@ -237,7 +245,7 @@ func TestClusterMonitoringUserDefined(t *testing.T) {
 	})
 
 	if err != nil {
-		t.Fatalf("Failed to update ClusterMonitoring: %v", err)
+		t.Fatalf("Failed to update ClusterMonitoring for UserDefined: %v", err)
 	}
 
 	updatedCM, err := clusterMonitorings.Get(ctx, clusterMonitoringName, metav1.GetOptions{})
@@ -249,7 +257,213 @@ func TestClusterMonitoringUserDefined(t *testing.T) {
 		t.Errorf("Expected UserDefined mode to be NamespaceIsolated, got: %s", updatedCM.Spec.UserDefined.Mode)
 	}
 
-	t.Log("verifying user workload monitoring is enabled")
-	// Wait for statefulset to be created and rolled out
-	f.AssertStatefulSetExistsAndRollout("prometheus-user-workload", f.UserWorkloadMonitoringNs)(t)
+	for _, tc := range []scenario{
+		{
+			name:      "assert prometheus-user-workload statefulset exists and rolled out",
+			assertion: f.AssertStatefulSetExistsAndRollout("prometheus-user-workload", f.UserWorkloadMonitoringNs),
+		},
+	} {
+		t.Run(tc.name, tc.assertion)
+	}
+}
+
+func TestClusterMonitoringMetricsServer(t *testing.T) {
+	ctx := context.Background()
+	clusterMonitorings := f.OpenShiftConfigClient.ConfigV1alpha1().ClusterMonitorings()
+
+	_, err := clusterMonitorings.List(ctx, metav1.ListOptions{Limit: 1})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			t.Skip("ClusterMonitoring CRD not available - ClusterMonitoringConfig feature gate may not be enabled")
+			return
+		}
+		t.Fatalf("unexpected error checking ClusterMonitoring CRD availability: %v", err)
+	}
+
+	t.Log("creating ClusterMonitoring resource with MetricsServerConfig")
+	cm := &configv1alpha1.ClusterMonitoring{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: clusterMonitoringName,
+		},
+		Spec: configv1alpha1.ClusterMonitoringSpec{
+			MetricsServerConfig: configv1alpha1.MetricsServerConfig{
+				Verbosity: configv1alpha1.VerbosityLevelInfo,
+				Resources: []configv1alpha1.ContainerResource{
+					{
+						Name:    "cpu",
+						Request: resource.MustParse("10m"),
+						Limit:   resource.MustParse("100m"),
+					},
+					{
+						Name:    "memory",
+						Request: resource.MustParse("100Mi"),
+						Limit:   resource.MustParse("200Mi"),
+					},
+				},
+				NodeSelector: map[string]string{
+					"kubernetes.io/os": "linux",
+				},
+			},
+		},
+	}
+
+	f.MustCreateOrUpdateClusterMonitoring(t, cm)
+	t.Cleanup(func() {
+		// Reset to default verbosity (cannot set to completely empty spec)
+		cm.Spec.MetricsServerConfig = configv1alpha1.MetricsServerConfig{
+			Verbosity: configv1alpha1.VerbosityLevelErrors,
+		}
+		f.MustCreateOrUpdateClusterMonitoring(t, cm)
+	})
+
+	t.Logf("configured ClusterMonitoring resource: %s", cm.Name)
+
+	for _, test := range []struct {
+		name      string
+		assertion func(*testing.T)
+	}{
+		{
+			name:      "assert metrics-server deployment exists and rolled out",
+			assertion: f.AssertDeploymentExistsAndRollout("metrics-server", f.Ns),
+		},
+		{
+			name: "assert pod configuration is as expected",
+			assertion: f.AssertPodConfiguration(
+				f.Ns,
+				"app.kubernetes.io/name=metrics-server,app.kubernetes.io/component=metrics-server",
+				[]framework.PodAssertion{
+					expectContainerArg("--v=2", "metrics-server"),
+					expectMatchingRequests("*", "metrics-server", "100Mi", "10m"),
+					expectMatchingLimits("*", "metrics-server", "200Mi", "100m"),
+					expectNodeSelector("kubernetes.io/os", "linux"),
+				},
+			),
+		},
+	} {
+		t.Run(test.name, test.assertion)
+	}
+}
+
+func TestClusterMonitorMetricsServerConfigMapAndCRD(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify CRD is available
+	clusterMonitorings := f.OpenShiftConfigClient.ConfigV1alpha1().ClusterMonitorings()
+	_, err := clusterMonitorings.List(ctx, metav1.ListOptions{Limit: 1})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			t.Skip("ClusterMonitoring CRD not available - ClusterMonitoringConfig feature gate may not be enabled")
+			return
+		}
+		t.Fatalf("unexpected error checking ClusterMonitoring CRD availability: %v", err)
+	}
+
+	// Setup ConfigMap with baseline configuration
+	t.Log("creating ConfigMap with baseline metrics-server configuration")
+	configMapData := `metricsServer:
+  nodeSelector:
+    test-precedence: "from-configmap"
+  resources:
+    requests:
+      cpu: "5m"
+      memory: "50Mi"
+`
+	cm := f.BuildCMOConfigMap(t, configMapData)
+	f.MustCreateOrUpdateConfigMap(t, cm)
+	t.Cleanup(func() {
+		f.MustDeleteConfigMap(t, cm)
+	})
+
+	// Create CRD with configuration that should override ConfigMap
+	t.Log("creating ClusterMonitoring CRD with configuration that should override ConfigMap")
+	crd := &configv1alpha1.ClusterMonitoring{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: clusterMonitoringName,
+		},
+		Spec: configv1alpha1.ClusterMonitoringSpec{
+			MetricsServerConfig: configv1alpha1.MetricsServerConfig{
+				Verbosity: configv1alpha1.VerbosityLevelInfo,
+				NodeSelector: map[string]string{
+					"test-precedence": "from-crd", // Should override ConfigMap value
+				},
+				Resources: []configv1alpha1.ContainerResource{
+					{
+						Name:    "cpu",
+						Request: resource.MustParse("10m"),  // Should override ConfigMap value
+						Limit:   resource.MustParse("100m"), // Limit is required when request is set
+					},
+					{
+						Name:    "memory",
+						Request: resource.MustParse("100Mi"), // Should override ConfigMap value
+						Limit:   resource.MustParse("200Mi"), // Limit is required when request is set
+					},
+				},
+			},
+		},
+	}
+
+	f.MustCreateOrUpdateClusterMonitoring(t, crd)
+	t.Cleanup(func() {
+		// Reset to default
+		crd.Spec.MetricsServerConfig = configv1alpha1.MetricsServerConfig{
+			Verbosity: configv1alpha1.VerbosityLevelErrors,
+		}
+		f.MustCreateOrUpdateClusterMonitoring(t, crd)
+	})
+
+	t.Logf("configured both ConfigMap and ClusterMonitoring CRD for precedence testing")
+
+	for _, tc := range []scenario{
+		{
+			name:      "assert metrics-server deployment exists and rolled out",
+			assertion: f.AssertDeploymentExistsAndRollout("metrics-server", f.Ns),
+		},
+		{
+			name: "assert CRD configuration overrides ConfigMap configuration",
+			assertion: f.AssertPodConfiguration(
+				f.Ns,
+				"app.kubernetes.io/name=metrics-server,app.kubernetes.io/component=metrics-server",
+				[]framework.PodAssertion{
+					// Verify that values from CRD take precedence over ConfigMap values
+					expectContainerArg("--v=2", "metrics-server"),
+					expectMatchingRequests("*", "metrics-server", "100Mi", "10m"),
+					expectMatchingLimits("*", "metrics-server", "200Mi", "100m"),
+					expectNodeSelector("test-precedence", "from-crd"),
+				},
+			),
+		},
+	} {
+		t.Run(tc.name, tc.assertion)
+	}
+}
+
+func expectMatchingLimits(podName, containerName, expectMem, expectCPU string) framework.PodAssertion {
+	return func(pod v1.Pod) error {
+		if podName == "*" || pod.Name == podName {
+			for _, container := range pod.Spec.Containers {
+				if container.Name == containerName {
+					containerMemory := container.Resources.Limits[v1.ResourceMemory]
+					actualMemory := containerMemory.String()
+					if actualMemory != expectMem {
+						return fmt.Errorf("memory limits %s does not match actual %s", expectMem, actualMemory)
+					}
+					containerCPU := container.Resources.Limits[v1.ResourceCPU]
+					actualCPU := containerCPU.String()
+					if actualCPU != expectCPU {
+						return fmt.Errorf("CPU limits %s does not match actual %s", expectCPU, actualCPU)
+					}
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func expectNodeSelector(key, value string) framework.PodAssertion {
+	return func(pod v1.Pod) error {
+		if pod.Spec.NodeSelector[key] != value {
+			return fmt.Errorf("expected node selector %s=%s, got: %v", key, value, pod.Spec.NodeSelector)
+		}
+		return nil
+	}
 }

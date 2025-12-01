@@ -317,6 +317,14 @@ func (f *Framework) CreateServiceAccount(namespace, serviceAccount string) (Clea
 
 	sa, err := f.KubeClient.CoreV1().ServiceAccounts(namespace).Create(ctx, sa, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			// If it already exists, get it and return a no-op cleanup
+			sa, err = f.KubeClient.CoreV1().ServiceAccounts(namespace).Get(ctx, serviceAccount, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return func() error { return nil }, nil
+		}
 		return nil, err
 	}
 
@@ -375,9 +383,10 @@ func (f *Framework) GetLogs(namespace string, podName, containerName string) (st
 
 func (f *Framework) CreateClusterRoleBinding(namespace, serviceAccount, clusterRole string) (CleanUpFunc, error) {
 	ctx := context.Background()
+	name := fmt.Sprintf("%s-%s", serviceAccount, clusterRole)
 	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("%s-%s", serviceAccount, clusterRole),
+			Name: name,
 			Labels: map[string]string{
 				E2eTestLabelName: E2eTestLabelValue,
 			},
@@ -398,6 +407,14 @@ func (f *Framework) CreateClusterRoleBinding(namespace, serviceAccount, clusterR
 
 	clusterRoleBinding, err := f.KubeClient.RbacV1().ClusterRoleBindings().Create(ctx, clusterRoleBinding, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			// If it already exists, get it and return a no-op cleanup
+			clusterRoleBinding, err = f.KubeClient.RbacV1().ClusterRoleBindings().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return func() error { return nil }, nil
+		}
 		return nil, err
 	}
 
@@ -488,9 +505,10 @@ func (f *Framework) CreateRoleBindingFromTypedRole(namespace, serviceAccount str
 
 func (f *Framework) CreateRoleBindingFromClusterRole(namespace, serviceAccount, clusterRole string) (CleanUpFunc, error) {
 	ctx := context.Background()
+	name := fmt.Sprintf("%s-%s", serviceAccount, clusterRole)
 	roleBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("%s-%s", serviceAccount, clusterRole),
+			Name: name,
 			Labels: map[string]string{
 				E2eTestLabelName: E2eTestLabelValue,
 			},
@@ -511,6 +529,14 @@ func (f *Framework) CreateRoleBindingFromClusterRole(namespace, serviceAccount, 
 
 	roleBinding, err := f.KubeClient.RbacV1().RoleBindings(namespace).Create(ctx, roleBinding, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			// If it already exists, get it and return a no-op cleanup
+			roleBinding, err = f.KubeClient.RbacV1().RoleBindings(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return func() error { return nil }, nil
+		}
 		return nil, err
 	}
 
@@ -521,9 +547,10 @@ func (f *Framework) CreateRoleBindingFromClusterRole(namespace, serviceAccount, 
 
 func (f *Framework) CreateRoleBindingFromRole(namespace, serviceAccount, role string) (CleanUpFunc, error) {
 	ctx := context.Background()
+	name := fmt.Sprintf("%s-%s", serviceAccount, role)
 	roleBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("%s-%s", serviceAccount, role),
+			Name: name,
 			Labels: map[string]string{
 				E2eTestLabelName: E2eTestLabelValue,
 			},
@@ -544,6 +571,14 @@ func (f *Framework) CreateRoleBindingFromRole(namespace, serviceAccount, role st
 
 	roleBinding, err := f.KubeClient.RbacV1().RoleBindings(namespace).Create(ctx, roleBinding, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			// If it already exists, get it and return a no-op cleanup
+			roleBinding, err = f.KubeClient.RbacV1().RoleBindings(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return func() error { return nil }, nil
+		}
 		return nil, err
 	}
 
